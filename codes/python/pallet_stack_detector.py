@@ -201,6 +201,69 @@ VARIANT_CONFIG = {
         'total_boxes': 91,
         'color': (255, 100, 80),     # Biru-merah
         'color_bright': (255, 160, 140),
+    },
+    3: {
+        'name': 'Variant YB P 700 G',
+        'short': 'YB700G',
+        'box_per_layer': 13,
+        'expected_layers': 7,
+        'total_boxes': 91,
+        'color': (0, 220, 0),        # Hijau
+        'color_bright': (100, 255, 100),
+    },
+    4: {
+        'name': 'Variant BB P 270G H',
+        'short': 'BB270G',
+        'box_per_layer': 11,
+        'expected_layers': 7,
+        'total_boxes': 77,
+        'color': (255, 120, 0),      # Biru
+        'color_bright': (255, 180, 80),
+    },
+    5: {
+        'name': 'Variant YB P 700G NON PROMO',
+        'short': 'YB700NP',
+        'box_per_layer': 13,
+        'expected_layers': 7,
+        'total_boxes': 91,
+        'color': (0, 0, 255),        # Merah
+        'color_bright': (100, 100, 255),
+    },
+    6: {
+        'name': 'Variant YB P 550G H',
+        'short': 'YB550G',
+        'box_per_layer': 13,
+        'expected_layers': 7,
+        'total_boxes': 91,
+        'color': (180, 50, 0),       # Biru Tua
+        'color_bright': (220, 100, 50),
+    },
+    7: {
+        'name': 'Variant YB P 250 G',
+        'short': 'YB250G',
+        'box_per_layer': 11,
+        'expected_layers': 8,
+        'total_boxes': 88,
+        'color': (0, 140, 255),      # Orange
+        'color_bright': (100, 200, 255),
+    },
+    8: {
+        'name': 'Variant BB P 77G H N',
+        'short': 'BB77G',
+        'box_per_layer': 20,
+        'expected_layers': 6,
+        'total_boxes': 120,
+        'color': (200, 50, 180),     # Ungu
+        'color_bright': (255, 120, 230),
+    },
+    9: {
+        'name': 'Variant YB P 1000G',
+        'short': 'YB1000G',
+        'box_per_layer': 11,
+        'expected_layers': 5,
+        'total_boxes': 55,
+        'color': (180, 105, 255),    # Pink
+        'color_bright': (220, 160, 255),
     }
 }
 

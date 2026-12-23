@@ -29,13 +29,15 @@ runs/
 codes/pallet/runs/
 
 # ── YOLO Model Weights (Binaries) ──
-*.pt
 *.onnx
 *.engine
 *.tflite
 yolov8n.pt
 yolo26n.pt
 fire_*.pt
+*.pth
+codes/models/easyocr
+codes/models/paddleocr
 
 # ── Python Cache & Virtual Environments ──
 __pycache__/

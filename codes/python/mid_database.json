@@ -1,0 +1,64 @@
+{
+  "variants": {
+    "Sachet_20gr_LunchBox": {
+      "mid": "1160964",
+      "barcode_itf14": "18998866609644",
+      "display_name": "Sedaap Kecap Manis Sachet 20gr Lunch Box",
+      "unit": "Variant Sachet 20gr Lunch Box"
+    },
+    "Variant_YB77": {
+      "mid": "1160803",
+      "barcode_itf14": "18998866608036",
+      "display_name": "Sedaap Kecap Manis YB 77",
+      "unit": "Variant YB 77"
+    },
+    "Variant_BB725": {
+      "mid": "20226",
+      "barcode_itf14": "18998866202265",
+      "display_name": "Kecap Sedaap Botol 725ml",
+      "unit": "Variant BB 725"
+    },
+    "Variant_YB_P_700_G": {
+      "mid": "1060808",
+      "barcode_itf14": "18998866608081",
+      "display_name": "Sedaap Kecap Manis YB P 700g",
+      "unit": "Variant YB P 700 G"
+    },
+    "Variant_BB_P_270G_H": {
+      "mid": "1220229",
+      "barcode_itf14": "18998866202296",
+      "display_name": "Sedaap Kecap Manis BB P 270G H",
+      "unit": "Variant BB P 270G H"
+    },
+    "Variant_YB_P_700G_NONPROMO": {
+      "mid": "1860808",
+      "barcode_itf14": "18998866608081",
+      "display_name": "Sedaap Kecap Manis YB P 700G NON PROMO",
+      "unit": "Variant YB P 700G NON PROMO"
+    },
+    "Variant_YB_P_550G_H": {
+      "mid": "63255",
+      "barcode_itf14": "18998866632550",
+      "display_name": "Sedaap Kecap Manis YB P 550G H",
+      "unit": "Variant YB P 550G H"
+    },
+    "Variant_YB_P_250_G": {
+      "mid": "1060804",
+      "barcode_itf14": "18998866608043",
+      "display_name": "Sedaap Kecap Manis YB P 250 G",
+      "unit": "Variant YB P 250 G"
+    },
+    "Variant_BB_P_77G_H_N": {
+      "mid": "1520227",
+      "barcode_itf14": "18998866202272",
+      "display_name": "Sedaap Kecap Manis BB P 77G H N",
+      "unit": "Variant BB P 77G H N"
+    },
+    "Variant_YB_P_1000G": {
+      "mid": "1120284",
+      "barcode_itf14": "18998866202845",
+      "display_name": "Sedaap Kecap Manis YB P 1000G",
+      "unit": "Variant YB P 1000G"
+    }
+  }
+}
