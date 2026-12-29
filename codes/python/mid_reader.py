@@ -66,6 +66,13 @@ except ImportError:
     HAS_PADDLEOCR = False
 
 
+try:
+    from openvino_utils import resolve_yolo_runtime, warmup_yolo_model
+    HAS_OV_UTILS = True
+except ImportError:
+    HAS_OV_UTILS = False
+
+
 class MIDReader:
     """
     Modul Pembaca MID & Barcode Kardus secara Two-Stage Hybrid.
@@ -86,7 +93,9 @@ class MIDReader:
         model_dir: Optional[str] = None,
         detector_model_path: Optional[str] = None,
         use_yolo_detector: bool = True,
-        detector_conf: float = 0.25
+        detector_conf: float = 0.25,
+        detector_backend: str = "auto",
+        detector_device: str = "auto"
     ):
         script_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -113,6 +122,9 @@ class MIDReader:
         # 2. Setup YOLO MID & Barcode Detector
         self.yolo_detector = None
         self.detector_model_path = None
+        self.detector_infer_device = None
+        self.detector_use_half = False
+        self.detector_runtime_desc = "Disabled"
         if use_yolo_detector and HAS_YOLO:
             if detector_model_path is None:
                 # Cari model di folder models/mid_barcode/
@@ -128,8 +140,30 @@ class MIDReader:
 
             if detector_model_path and os.path.exists(detector_model_path):
                 try:
-                    self.yolo_detector = YOLO(detector_model_path)
-                    self.detector_model_path = detector_model_path
+                    if HAS_OV_UTILS:
+                        rt = resolve_yolo_runtime(
+                            detector_model_path,
+                            backend=detector_backend,
+                            device=detector_device,
+                            imgsz=640,
+                        )
+                        load_path = rt["model_path"]
+                        self.detector_infer_device = rt["device"]
+                        self.detector_use_half = rt["use_half"]
+                        self.detector_runtime_desc = rt["desc"]
+                    else:
+                        load_path = detector_model_path
+                        self.detector_runtime_desc = "PyTorch"
+
+                    self.yolo_detector = YOLO(load_path, task="detect")
+                    self.detector_model_path = load_path
+                    if HAS_OV_UTILS:
+                        warmup_yolo_model(
+                            self.yolo_detector,
+                            imgsz=640,
+                            device=self.detector_infer_device,
+                            use_half=self.detector_use_half,
+                        )
                 except Exception as e:
                     print(f"[MIDReader] Peringatan: Gagal memuat model detector: {e}")
 
@@ -140,7 +174,8 @@ class MIDReader:
         self.db = self._load_database(db_path)
 
         # Cetak Status Engine
-        det_status = f"YOLO ({os.path.basename(self.detector_model_path)})" if self.yolo_detector else "Disabled / Not Found"
+        det_label = os.path.basename(self.detector_model_path.rstrip("/\\")) if self.detector_model_path else ""
+        det_status = f"YOLO ({det_label} | {self.detector_runtime_desc})" if self.yolo_detector else "Disabled / Not Found"
         ocr_status = "PaddleOCR PP-OCRv4 (Ready)" if self.use_paddle else ("EasyOCR (Fallback)" if self.use_easyocr else "Disabled")
         barcode_status = (
             "zxing-cpp + pyzbar" if (self.use_barcode and HAS_ZXING and HAS_PYZBAR)
@@ -205,7 +240,12 @@ class MIDReader:
 
         detected = []
         try:
-            results = self.yolo_detector(image, conf=self.detector_conf, verbose=False)[0]
+            pred_kwargs = {"conf": self.detector_conf, "verbose": False}
+            if self.detector_infer_device is not None:
+                pred_kwargs["device"] = self.detector_infer_device
+            if self.detector_use_half:
+                pred_kwargs["half"] = True
+            results = self.yolo_detector(image, **pred_kwargs)[0]
             for box in results.boxes:
                 cls_id = int(box.cls[0])
                 cls_name = self.yolo_detector.names.get(cls_id, str(cls_id))
