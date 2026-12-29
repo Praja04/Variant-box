@@ -1,24 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-Pallet Variant Auto-Capture Evaluator (Headless / All-Day Mode)
-Khusus untuk evaluasi pembacaan model YOLO26 + MID OCR di conveyor.
+Pallet Variant Auto-Capture & Counter (Headless / GUI Mode)
+Untuk deploy produksi & evaluasi pembacaan YOLO26 + MID (Barcode + PaddleOCR) di conveyor.
 
 Fitur utama:
-  1. Default Headless (tanpa GUI window) agar aman jalan seharian; tambah --gui jika ingin pantau/atur ROI.
-  2. Sinkronisasi frame kamera asli (frame_id tracking) sehingga di 15 FPS, trigger 3 frame = ~0.2 detik nyata.
-  3. Auto-capture berbasis Detect ROI tanpa time cooldown (event-driven):
-       - NEW_BOX      : Box masuk ke Detect ROI dan stabil selama 3 frame.
-       - COUNT_CHANGE : Jumlah box di ROI berubah selama 3 frame (mis. box sebelahan/dempet masuk).
-       - CLASS_CHANGE : Variant dominan di ROI berubah selama 3 frame.
-       - NEXT_BOX     : Box depan keluar & box di belakangnya langsung menggantikan tanpa jeda kosong.
-  4. Motion Fallback di Detect ROI (HANYA capture yang MISSED):
-       - Hanya aktif saat YOLO mendeteksi 0 box di ROI, tetapi ada gerakan objek di ROI selama 3 frame.
-       - Tidak akan men-trigger jika YOLO sudah berhasil membaca box.
-  5. Simpan Raw Frame (bersih untuk evaluasi/re-training CVAT) + Overlay Frame + log CSV & Excel.
+  1. Default Headless (tanpa GUI window) agar aman jalan lama; tambah --gui untuk pantau/atur ROI.
+  2. 2 Mode ROI & Capture Line (tersimpan di roi_config.json):
+       - RECT   : Detect ROI persegi + 1 garis capture vertikal otomatis.
+       - CUSTOM : Detect ROI polygon bebas/abstrak + 1 garis capture lurus miring/serong + flip arah.
+  3. Per-box tracking di Capture Line + anti-skip saat stream lag (LAG_FLUSH) + sliding-window 4 frame.
+  4. Filter anti background noise (confidence, geometri box, containment/bridge overlap, objek diam).
+  5. Motion Fallback di Detect ROI (MISSED_BY_YOLO saat YOLO 0 deteksi) + simpan raw/overlay & Excel (.xlsx).
 
 Contoh jalankan:
-  python pallet_eval_autocapture.py            # Headless seharian (pakai roi_config.json)
-  python pallet_eval_autocapture.py --gui      # Dengan GUI window (untuk cek/drag ROI)
+  python pallet_eval_autocapture.py            # Headless (pakai roi_config.json)
+  python pallet_eval_autocapture.py --gui      # Dengan GUI window (untuk cek/atur ROI)
 """
 
 import argparse
@@ -57,7 +53,7 @@ VARIANT_CONFIG = {
 }
 
 CAMERA_SOURCE         = "rtsp://admin:1q2w3e4r@10.11.9.128:554/Streaming/Channels/101"
-CONFIDENCE_THRESHOLD  = 0.40
+CONFIDENCE_THRESHOLD  = 0.50    # Dinaikkan dari 0.40 untuk menekan background noise
 TRIGGER_FRAMES        = 3       # 3 frame nyata kamera (di 15 FPS = ~0.2 detik setelah lewat Capture Line)
 CAPTURE_LINE_RATIO    = 0.60    # Posisi 1 garis capture vertikal di dalam ROI (0.50 = tengah ROI)
 EMPTY_RESET_FRAMES    = 2       # Jumlah frame kosong berturut-turut untuk reset state ROI
@@ -65,7 +61,15 @@ MAX_FRAME_STEP_PX     = 320.0   # Toleransi gerak maju 1 box antar-frame (tahan 
 TRACK_EXPIRE_FRAMES   = 6       # ~0.4 detik untuk track belum capture
 CAPTURED_EXPIRE_FRAMES = 15     # ~1.0 detik untuk track sudah capture agar roller/flicker tidak double-count
 MAX_BACKWARD_PX       = 25.0    # Batas mundur maksimal saat masih terlihat agar track tidak pindah ke box belakang
-LAG_FLUSH_MIN_CONF    = 0.55    # Confidence minimal untuk flush box 1-frame yang keburu hilang saat stream lag
+MIN_TRACK_MOVE_PX     = 15.0    # Minimal perpindahan px agar objek diam (background noise) tidak dihitung
+LAG_FLUSH_MIN_CONF    = 0.65    # Confidence minimal untuk flush box 1-frame yang keburu hilang saat stream lag
+
+# Filter Geometri Box (ternormalisasi terhadap ukuran frame, anti background noise & box overlap raksasa)
+MIN_BOX_W_NORM        = 0.06
+MIN_BOX_H_NORM        = 0.07
+MAX_BOX_AREA_NORM     = 0.45
+MIN_BOX_ASPECT        = 0.45
+MAX_BOX_ASPECT        = 2.60
 ENABLE_FP16          = True
 AUTO_MID_READ        = True
 CLASS_VOTE_WINDOW    = 4       # Sliding window 4 frame terakhir per track (tahan blur/kedip tanpa bawa frame jauh)
@@ -663,11 +667,12 @@ class EvalSaveWorker:
             )
 
         motion_ratio_str = f"{item.get('motion_ratio', 0.0):.2%}"
+        counted_qty = 0 if is_missed else int(item.get("counted_qty", len(dets)))
         row = (
             self.seq,
             ts_str,
             reason,
-            len(dets),
+            counted_qty,
             dom_name,
             dom_cls_val,
             avg_conf_str,
@@ -746,7 +751,7 @@ class ROIEvalTrigger:
         self.missed_captured_in_episode = False
 
     @staticmethod
-    def _iou_union(a, b):
+    def _iou_and_containment(a, b):
         ix1 = max(a["x1"], b["x1"])
         iy1 = max(a["y1"], b["y1"])
         ix2 = min(a["x2"], b["x2"])
@@ -755,20 +760,46 @@ class ROIEvalTrigger:
         ih = max(0.0, iy2 - iy1)
         inter = iw * ih
         if inter <= 0.0:
-            return 0.0
+            return 0.0, 0.0
         area_a = max(1.0, (a["x2"] - a["x1"]) * (a["y2"] - a["y1"]))
         area_b = max(1.0, (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
-        return inter / max(1.0, area_a + area_b - inter)
+        iou = inter / max(1.0, area_a + area_b - inter)
+        contain = inter / min(area_a, area_b)
+        return iou, contain
 
-    def _dedup_detections(self, detections, iou_thresh=0.45):
-        """Buang deteksi tumpang-tindih pada 1 kardus yang sama, tapi pertahankan 2 kardus dempet."""
+    def _dedup_detections(self, detections, iou_thresh=0.45, contain_thresh=0.70):
+        """Buang deteksi tumpang-tindih / terkurung pada 1 kardus yang sama, tapi pertahankan 2 kardus dempet."""
         sorted_d = sorted(detections, key=lambda d: d["confidence"], reverse=True)
         kept = []
         for d in sorted_d:
-            if any(self._iou_union(d, k) > iou_thresh for k in kept):
-                continue
-            kept.append(d)
+            drop = False
+            for k in kept:
+                iou, contain = self._iou_and_containment(d, k)
+                if iou > iou_thresh or contain > contain_thresh:
+                    drop = True
+                    break
+            if not drop:
+                kept.append(d)
         return kept
+
+    @staticmethod
+    def _is_bridge_overlap(det, matched_boxes):
+        """Deteksi kotak overlap palsu yang menjembatani >=2 box aktif sekaligus."""
+        if len(matched_boxes) < 2:
+            return False
+        area_d = max(1.0, (det["x2"] - det["x1"]) * (det["y2"] - det["y1"]))
+        hit_count = 0
+        sum_inter = 0.0
+        for mb in matched_boxes:
+            ix1 = max(det["x1"], mb["x1"])
+            iy1 = max(det["y1"], mb["y1"])
+            ix2 = min(det["x2"], mb["x2"])
+            iy2 = min(det["y2"], mb["y2"])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter / area_d >= 0.15:
+                hit_count += 1
+                sum_inter += inter
+        return hit_count >= 2 and (sum_inter / area_d) >= 0.45
 
     @staticmethod
     def get_top_detection_class(detections):
@@ -926,6 +957,9 @@ class ROIEvalTrigger:
                 tr = self.tracks[tid]
                 tr["cx"] = cx
                 tr["cy"] = cy
+                disp = ((cx - tr["init_cx"]) ** 2 + (cy - tr["init_cy"]) ** 2) ** 0.5
+                if disp > tr["max_disp"]:
+                    tr["max_disp"] = disp
                 tr["min_s"] = min(tr["min_s"], s_val)
                 tr["last_s"] = s_val
                 tr["cls"] = det["class"]
@@ -943,10 +977,12 @@ class ROIEvalTrigger:
             for tid, tr in self.tracks.items():
                 if tid not in matched_tids:
                     tr["missing"] += 1
+                    moved_ok = (tr["max_disp"] >= MIN_TRACK_MOVE_PX) or (tr["seen"] == 1 and tr["conf"] >= LAG_FLUSH_MIN_CONF)
                     if (
                         tr["missing"] == 1
                         and not tr["captured"]
                         and tr["last_s"] >= 0.0
+                        and moved_ok
                         and (tr["seen"] >= 2 or tr["conf"] >= LAG_FLUSH_MIN_CONF)
                     ):
                         tr["captured"] = True
@@ -958,9 +994,12 @@ class ROIEvalTrigger:
             for tid in expired:
                 del self.tracks[tid]
 
-            # Buat track baru untuk deteksi yang belum punya track (hanya blokir duplikat aktif di titik yg sama)
+            # Buat track baru untuk deteksi yang belum punya track (tolak kotak jembatan overlap & blokir duplikat)
+            matched_boxes = [clean_dets[i] for i in matched_dets]
             for di, det in enumerate(clean_dets):
                 if di in matched_dets:
+                    continue
+                if self._is_bridge_overlap(det, matched_boxes):
                     continue
                 cx = (det["x1"] + det["x2"]) / 2.0
                 cy = (det["y1"] + det["y2"]) / 2.0
@@ -976,6 +1015,9 @@ class ROIEvalTrigger:
                 self.tracks[self.next_track_id] = {
                     "cx": cx,
                     "cy": cy,
+                    "init_cx": cx,
+                    "init_cy": cy,
+                    "max_disp": 0.0,
                     "min_s": s_val,
                     "last_s": s_val,
                     "cls": det["class"],
@@ -988,10 +1030,12 @@ class ROIEvalTrigger:
                 }
                 self.next_track_id += 1
 
-            # Cek setiap track aktif yang melintasi Capture Line & voting sliding-window 4 frame terakhir
+            # Cek setiap track aktif yang melintasi Capture Line, bergerak (bukan objek diam), & voting 4 frame
             newly_triggered = []
             for tid, tr in self.tracks.items():
                 if tr["missing"] != 0 or tr["captured"]:
+                    continue
+                if tr["max_disp"] < MIN_TRACK_MOVE_PX:
                     continue
                 # Jika jelas menyeberang dari sebelum garis -> sesudah garis, cukup 2 frame agar tahan frame drop
                 req_frames = min(2, self.trigger_frames) if tr["min_s"] < 0.0 else self.trigger_frames
@@ -1031,10 +1075,12 @@ class ROIEvalTrigger:
         expired = []
         for tid, tr in self.tracks.items():
             tr["missing"] += 1
+            moved_ok = (tr["max_disp"] >= MIN_TRACK_MOVE_PX) or (tr["seen"] == 1 and tr["conf"] >= LAG_FLUSH_MIN_CONF)
             if (
                 tr["missing"] == 1
                 and not tr["captured"]
                 and tr["last_s"] >= 0.0
+                and moved_ok
                 and (tr["seen"] >= 2 or tr["conf"] >= LAG_FLUSH_MIN_CONF)
             ):
                 tr["captured"] = True
@@ -1471,6 +1517,18 @@ def main():
                     y1 = by1 * inv_yolo_scale + off_y
                     x2 = bx2 * inv_yolo_scale + off_x
                     y2 = by2 * inv_yolo_scale + off_y
+                    bw_n = (x2 - x1) / float(fw)
+                    bh_n = (y2 - y1) / float(fh)
+                    area_n = bw_n * bh_n
+                    aspect = bw_n / max(1e-6, bh_n)
+                    if (
+                        bw_n < MIN_BOX_W_NORM
+                        or bh_n < MIN_BOX_H_NORM
+                        or area_n > MAX_BOX_AREA_NORM
+                        or aspect < MIN_BOX_ASPECT
+                        or aspect > MAX_BOX_ASPECT
+                    ):
+                        continue
                     cx = (x1 + x2) / 2.0
                     cy = (y1 + y2) / 2.0
                     if poly_pts_px is not None:
@@ -1506,38 +1564,42 @@ def main():
                 reason = event["reason"]
                 if reason == "MISSED_BY_YOLO":
                     stats_missed += 1
+                    counted_qty = 0
                 else:
                     stats_det += 1
                     counted_list = event.get("counted_classes") or [event["dom_cls"]]
+                    counted_qty = len(counted_list)
                     for c_id in counted_list:
                         variant_counts[c_id] = variant_counts.get(c_id, 0) + 1
                         stats_boxes += 1
 
                 cap_frame = frame
                 cap_dets = list(detections)
+                retry_snaps = [(rf, rd) for rf, rd in list(recent_frames)[-2::-1]]
                 if reason == "LAG_FLUSH" and len(recent_frames) >= 2:
                     prev_f, prev_dets = list(recent_frames)[-2]
                     if prev_dets:
                         cap_frame = prev_f
                         cap_dets = list(prev_dets)
+                        retry_snaps = []
                 elif reason == "LAG_FLUSH" and event.get("flushed_dets"):
                     cap_dets = list(event["flushed_dets"])
 
                 ovl_img = draw_eval_overlay(
                     cap_frame, cap_dets, (rx1, ry1, rx2, ry2),
                     motion_ratio, motion_boxes,
-                    mid_result=save_worker.last_mid_result,
+                    mid_result=None,
                     stats_boxes=stats_boxes, stats_det=stats_det, stats_missed=stats_missed,
                     variant_counts=variant_counts,
                     poly_pts=poly_pts_px, line_spec=line_spec, show_gui_controls=False,
                 )
-                retry_snaps = [(rf, rd) for rf, rd in list(recent_frames)[-2::-1]]
                 save_worker.enqueue({
                     "timestamp": datetime.now(),
                     "reason": reason,
                     "raw_frame": cap_frame.copy(),
                     "overlay_frame": ovl_img,
                     "detections": cap_dets,
+                    "counted_qty": counted_qty,
                     "dom_cls": event["dom_cls"],
                     "dom_conf": event["dom_conf"],
                     "motion_ratio": event["motion_ratio"],

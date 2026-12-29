@@ -6,3 +6,10 @@ PyYAML>=6.0
 pandas>=2.0.0
 matplotlib>=3.7.0
 
+# MID & Barcode Reader (Two-Stage Hybrid)
+paddlepaddle>=3.0.0,<4.0.0
+paddleocr>=3.0.0,<4.0.0
+zxing-cpp>=2.2.0
+pyzbar>=0.1.9
+# easyocr>=1.7.0  # Opsional (fallback OCR full-frame)
+

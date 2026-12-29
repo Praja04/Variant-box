@@ -29,6 +29,7 @@ runs/
 codes/pallet/runs/
 
 # ── YOLO Model Weights (Binaries) ──
+*.pt
 *.onnx
 *.engine
 *.tflite
