@@ -1,5 +1,6 @@
 opencv-python>=4.8.0
 ultralytics>=8.0.0
+openvino>=2024.0.0  # Akselerasi CPU & Intel UHD iGPU tanpa NVIDIA GPU
 numpy>=1.24.0
 openpyxl>=3.1.0
 PyYAML>=6.0

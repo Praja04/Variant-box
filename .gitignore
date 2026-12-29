@@ -33,6 +33,7 @@ codes/pallet/runs/
 *.onnx
 *.engine
 *.tflite
+*_openvino_model/
 yolov8n.pt
 yolo26n.pt
 fire_*.pt

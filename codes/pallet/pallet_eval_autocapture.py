@@ -10,7 +10,7 @@ Fitur utama:
        - CUSTOM : Detect ROI polygon bebas/abstrak + 1 garis capture lurus miring/serong + flip arah.
   3. Per-box tracking di Capture Line + anti-skip saat stream lag (LAG_FLUSH) + sliding-window 4 frame.
   4. Filter anti background noise (confidence, geometri box, containment/bridge overlap, objek diam).
-  5. Motion Fallback di Detect ROI (MISSED_BY_YOLO saat YOLO 0 deteksi) + simpan raw/overlay & Excel (.xlsx).
+  5. Auto-save raw/overlay (detected_raw & detected_overlay) + MID (Barcode & PaddleOCR) & Excel (.xlsx).
 
 Contoh jalankan:
   python pallet_eval_autocapture.py            # Headless (pakai roi_config.json)
@@ -37,6 +37,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PYTHON_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "python"))
 if PYTHON_DIR not in sys.path:
     sys.path.append(PYTHON_DIR)
+
+from openvino_utils import resolve_yolo_runtime, warmup_yolo_model
 
 # ============= CONFIGURATION =============
 VARIANT_CONFIG = {
@@ -76,12 +78,6 @@ CLASS_VOTE_WINDOW    = 4       # Sliding window 4 frame terakhir per track (taha
 MID_RETRY_FRAMES     = 2       # 1 frame utama + 1 frame cadangan (ringan, anti-lag)
 EXCEL_FLUSH_EVERY    = 20      # Simpan .xlsx tiap 20 capture (plus saat idle/keluar) agar tidak berat tiap box
 
-# Motion Fallback (HANYA untuk box yang gagal terdeteksi YOLO di dalam ROI)
-ENABLE_MOTION_FALLBACK  = True
-MOTION_WARMUP_FRAMES    = 30    # ~2 detik di 15 FPS untuk stabilisasi background
-MOTION_AREA_RATIO       = 0.03  # Minimal 3% area ROI bergerak agar dianggap ada box lewat
-MOTION_QUIET_FRAMES     = 2     # Jumlah frame tenang untuk reset episode missed
-
 # Mode CUSTOM: redupkan & blur area di luar polygon pada gambar yang masuk ke YOLO
 DIM_OUTSIDE_POLY_FACTOR = 0.25  # 0.25 = redup 25% di luar polygon (1.0 = tidak diredupkan)
 BLUR_OUTSIDE_POLY       = True
@@ -92,11 +88,9 @@ BASE_OUT_DIR    = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "output", f"eva
 
 DIR_DET_RAW     = os.path.join(BASE_OUT_DIR, "detected_raw")
 DIR_DET_OVL     = os.path.join(BASE_OUT_DIR, "detected_overlay")
-DIR_MISSED_RAW  = os.path.join(BASE_OUT_DIR, "missed_raw")
-DIR_MISSED_OVL  = os.path.join(BASE_OUT_DIR, "missed_overlay")
 
 def ensure_output_dirs():
-    for d in (DIR_DET_RAW, DIR_DET_OVL, DIR_MISSED_RAW, DIR_MISSED_OVL):
+    for d in (DIR_DET_RAW, DIR_DET_OVL):
         os.makedirs(d, exist_ok=True)
 
 
@@ -487,7 +481,7 @@ class EvalSaveWorker:
     HEADERS = (
         "Seq", "Timestamp", "Trigger Reason", "Box Count",
         "Dominant Variant", "Class ID", "Avg Confidence",
-        "All Detections", "MID Code", "MID Status", "Motion Ratio",
+        "All Detections", "MID Code", "MID Status",
         "Raw File", "Overlay File"
     )
 
@@ -509,13 +503,21 @@ class EvalSaveWorker:
 
     def _init_logs(self):
         if os.path.exists(self.xlsx_path):
-            self.wb = openpyxl.load_workbook(self.xlsx_path)
-            self.ws = self.wb.active
-        else:
-            self.wb = openpyxl.Workbook()
-            self.ws = self.wb.active
-            self.ws.append(self.HEADERS)
-            self.wb.save(self.xlsx_path)
+            wb_old = openpyxl.load_workbook(self.xlsx_path)
+            ws_old = wb_old.active
+            first_row = tuple(c.value for c in ws_old[1]) if ws_old.max_row >= 1 else ()
+            if first_row == tuple(self.HEADERS):
+                self.wb = wb_old
+                self.ws = ws_old
+                return
+            wb_old.close()
+            backup_name = f"eval_log_{RUN_DATE_STR}_prev_{datetime.now().strftime('%H%M%S')}.xlsx"
+            os.replace(self.xlsx_path, os.path.join(BASE_OUT_DIR, backup_name))
+
+        self.wb = openpyxl.Workbook()
+        self.ws = self.wb.active
+        self.ws.append(self.HEADERS)
+        self.wb.save(self.xlsx_path)
 
     def _flush_excel(self, force=False):
         if self.wb is None or self._dirty_rows <= 0:
@@ -580,13 +582,10 @@ class EvalSaveWorker:
         ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         ts_file = now_dt.strftime("%Y%m%d_%H%M%S_%f")[:-3]
         reason = item["reason"]
-        is_missed = (reason == "MISSED_BY_YOLO")
 
         fname = f"{ts_file}_{self.seq:05d}_{reason}.jpg"
-        raw_dir = DIR_MISSED_RAW if is_missed else DIR_DET_RAW
-        ovl_dir = DIR_MISSED_OVL if is_missed else DIR_DET_OVL
-        raw_path = os.path.join(raw_dir, fname)
-        ovl_path = os.path.join(ovl_dir, fname)
+        raw_path = os.path.join(DIR_DET_RAW, fname)
+        ovl_path = os.path.join(DIR_DET_OVL, fname)
 
         f_raw = item["raw_frame"]
         f_ovl = item["overlay_frame"]
@@ -596,7 +595,7 @@ class EvalSaveWorker:
         mid_res = None
         target_bx = None
 
-        if not is_missed and dets:
+        if dets:
             dom_cls = item["dom_cls"]
             v_name = VARIANT_CONFIG.get(dom_cls, {}).get("name", f"Class_{dom_cls}")
             main_det = max(dets, key=lambda d: d["confidence"])
@@ -620,26 +619,6 @@ class EvalSaveWorker:
                     if cand and cand.get("mid"):
                         mid_res = cand
                         break
-        elif is_missed and self.mid_reader is not None:
-            rx1, ry1, rx2, ry2 = item.get("roi_coords", (0, 0, f_raw.shape[1], f_raw.shape[0]))
-            m_boxes = item.get("motion_boxes") or []
-            if m_boxes:
-                lg = max(m_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
-                if (lg[2] - lg[0]) >= 100 and (lg[3] - lg[1]) >= 70:
-                    target_bx = (rx1 + lg[0], ry1 + lg[1], rx1 + lg[2], ry1 + lg[3])
-            if target_bx is None:
-                target_bx = (rx1, ry1, rx2, ry2)
-            mid_res = self._inspect_mid(
-                f_raw, target_bx, expected_variant=None, allow_fallback=False
-            )
-            if not mid_res or not mid_res.get("mid"):
-                for prev_f, _ in item.get("retry_frames", []):
-                    cand = self._inspect_mid(
-                        prev_f, (rx1, ry1, rx2, ry2), expected_variant=None, allow_fallback=False
-                    )
-                    if cand and cand.get("mid"):
-                        mid_res = cand
-                        break
 
         if mid_res and mid_res.get("mid"):
             mid_code = mid_res.get("mid")
@@ -652,22 +631,15 @@ class EvalSaveWorker:
         cv2.imwrite(raw_path, f_raw, [cv2.IMWRITE_JPEG_QUALITY, 95])
         cv2.imwrite(ovl_path, f_ovl, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
-        if is_missed:
-            det_summary = "-"
-            dom_name = "MISSED"
-            dom_cls_val = -1
-            avg_conf_str = "0.00%"
-        else:
-            dom_cls_val = item["dom_cls"]
-            dom_name = VARIANT_CONFIG.get(dom_cls_val, {}).get("name", f"Class_{dom_cls_val}")
-            avg_conf_str = f"{item['dom_conf']:.2%}"
-            det_summary = "; ".join(
-                f"{VARIANT_CONFIG.get(d['class'], {}).get('name', d['class'])}:{d['confidence']:.0%}"
-                for d in dets
-            )
+        dom_cls_val = item["dom_cls"]
+        dom_name = VARIANT_CONFIG.get(dom_cls_val, {}).get("name", f"Class_{dom_cls_val}")
+        avg_conf_str = f"{item['dom_conf']:.2%}"
+        det_summary = "; ".join(
+            f"{VARIANT_CONFIG.get(d['class'], {}).get('name', d['class'])}:{d['confidence']:.0%}"
+            for d in dets
+        )
 
-        motion_ratio_str = f"{item.get('motion_ratio', 0.0):.2%}"
-        counted_qty = 0 if is_missed else int(item.get("counted_qty", len(dets)))
+        counted_qty = int(item.get("counted_qty", len(dets)))
         row = (
             self.seq,
             ts_str,
@@ -679,22 +651,15 @@ class EvalSaveWorker:
             det_summary,
             mid_code,
             mid_status,
-            motion_ratio_str,
             os.path.relpath(raw_path, BASE_OUT_DIR),
             os.path.relpath(ovl_path, BASE_OUT_DIR),
         )
         self._append_log(row)
 
-        if is_missed:
-            print(
-                f"  [CAPTURE #{self.seq:04d}] {reason:14s} | motion={motion_ratio_str} | "
-                f"MID={mid_code} [{mid_status}] -> {fname}"
-            )
-        else:
-            print(
-                f"  [CAPTURE #{self.seq:04d}] {reason:14s} | n={len(dets)} | "
-                f"{dom_name} ({avg_conf_str}) | MID={mid_code} [{mid_status}]"
-            )
+        print(
+            f"  [CAPTURE #{self.seq:04d}] {reason:14s} | n={len(dets)} | "
+            f"{dom_name} ({avg_conf_str}) | MID={mid_code} [{mid_status}]"
+        )
 
     def stop(self):
         self.running = False
@@ -703,12 +668,12 @@ class EvalSaveWorker:
         self._flush_excel(force=True)
 
 
-# ============= EVENT-DRIVEN ROI TRIGGER & MOTION FALLBACK =============
+# ============= EVENT-DRIVEN ROI TRIGGER =============
 class ROIEvalTrigger:
     """
     Auto-capture berbasis Detect ROI tanpa time cooldown:
       - Trigger setelah kondisi bertahan `trigger_frames` frame kamera asli (default 3 frame = 0.2s @ 15 FPS).
-      - Motion fallback HANYA trigger ketika YOLO mendeteksi 0 box di ROI namun terdapat gerakan objek.
+      - Per-box tracking di Capture Line + LAG_FLUSH saat box hilang akibat lag.
     """
     def __init__(
         self,
@@ -716,27 +681,11 @@ class ROIEvalTrigger:
         capture_line_ratio=0.50,
         empty_reset_frames=2,
         max_step_px=130.0,
-        enable_motion=True,
-        motion_warmup=30,
-        motion_area_ratio=0.03,
-        motion_quiet_frames=2,
     ):
         self.trigger_frames = trigger_frames
         self.capture_line_ratio = capture_line_ratio
         self.empty_reset_frames = empty_reset_frames
         self.max_step_px = max_step_px
-
-        self.enable_motion = enable_motion
-        self.motion_warmup = motion_warmup
-        self.motion_area_ratio = motion_area_ratio
-        self.motion_quiet_frames = motion_quiet_frames
-        self.bg_sub = (
-            cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=40, detectShadows=False)
-            if enable_motion else None
-        )
-        self.morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self._last_roi_shape = None
-        self._warmup_left = motion_warmup
 
         # State tracking per-box (mendukung 2+ box dempet / sebelahan)
         self.frame_counter = 0
@@ -744,11 +693,6 @@ class ROIEvalTrigger:
         self.tracks = {}
         self.track_expire_frames = TRACK_EXPIRE_FRAMES
         self.captured_expire_frames = CAPTURED_EXPIRE_FRAMES
-
-        # State motion fallback
-        self.missed_streak = 0
-        self.no_motion_streak = 0
-        self.missed_captured_in_episode = False
 
     @staticmethod
     def _iou_and_containment(a, b):
@@ -831,95 +775,15 @@ class ROIEvalTrigger:
         lx = rx1 + self.capture_line_ratio * max(1.0, float(rx2 - rx1))
         return (lx, float(ry1), 1.0, 0.0)
 
-    def _motion_at_capture_line(self, motion_boxes, roi_coords, line_spec=None):
-        if not motion_boxes:
-            return False
-        spec = self._resolve_line_spec(roi_coords, line_spec)
-        rx1, ry1 = roi_coords[0], roi_coords[1]
-        largest = max(motion_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
-        mcx = rx1 + (largest[0] + largest[2]) / 2.0
-        mcy = ry1 + (largest[1] + largest[3]) / 2.0
-        return self._point_past_line(mcx, mcy, spec)
-
-    def _analyze_motion(self, roi_frame, learning_rate=0.001, roi_mask=None, need_boxes=True):
-        """Hitung rasio piksel bergerak + bounding boxes kontur gerakan di dalam ROI (downscaled 320px agar cepat)."""
-        if self.bg_sub is None or roi_frame is None or roi_frame.size == 0:
-            return 0.0, []
-        orig_h, orig_w = roi_frame.shape[:2]
-        scale = min(1.0, 320.0 / float(max(orig_w, orig_h)))
-        if scale < 1.0:
-            sw, sh = max(32, int(orig_w * scale)), max(32, int(orig_h * scale))
-            small_bgr = cv2.resize(roi_frame, (sw, sh), interpolation=cv2.INTER_AREA)
-            small_mask = (
-                cv2.resize(roi_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
-                if (roi_mask is not None and roi_mask.shape[:2] == (orig_h, orig_w)) else None
-            )
-        else:
-            sw, sh = orig_w, orig_h
-            small_bgr = roi_frame
-            small_mask = roi_mask if (roi_mask is not None and roi_mask.shape[:2] == (orig_h, orig_w)) else None
-
-        gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
-        fg = self.bg_sub.apply(gray, learningRate=learning_rate)
-        if not need_boxes:
-            return 0.0, []
-
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.morph_kernel)
-        fg = cv2.dilate(fg, self.morph_kernel, iterations=1)
-
-        if small_mask is not None:
-            fg = cv2.bitwise_and(fg, fg, mask=small_mask)
-            active_area = max(1.0, float(np.count_nonzero(small_mask)))
-        else:
-            active_area = float(fg.size)
-
-        ratio = float(np.count_nonzero(fg)) / active_area
-        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        min_contour_area = max(25.0, 0.008 * active_area)
-        inv_sx = float(orig_w) / float(sw)
-        inv_sy = float(orig_h) / float(sh)
-        boxes = []
-        for cnt in contours:
-            if cv2.contourArea(cnt) >= min_contour_area:
-                x, y, w, h = cv2.boundingRect(cnt)
-                boxes.append((int(x * inv_sx), int(y * inv_sy), int((x + w) * inv_sx), int((y + h) * inv_sy)))
-        return ratio, boxes
-
-    def update(self, detections, roi_frame, roi_coords=None, line_spec=None, roi_mask=None):
-        """
-        Return dict capture event jika waktunya capture, atau None jika tidak.
-        Selalu update background model agar adaptif sepanjang hari.
-        """
+    def update(self, detections, roi_coords=None, line_spec=None):
+        """Return dict capture event jika waktunya capture, atau None jika tidak."""
         if roi_coords is None:
-            rh, rw = roi_frame.shape[:2] if roi_frame is not None and roi_frame.size > 0 else (720, 1280)
-            roi_coords = (0, 0, rw, rh)
-
-        cur_shape = roi_frame.shape[:2] if roi_frame is not None and roi_frame.size > 0 else None
-        if self.enable_motion and cur_shape is not None and cur_shape != self._last_roi_shape:
-            self.bg_sub = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=40, detectShadows=False)
-            self._last_roi_shape = cur_shape
-            self._warmup_left = self.motion_warmup
+            roi_coords = (0, 0, 1280, 720)
 
         self.frame_counter += 1
-        in_warmup = self._warmup_left > 0
-        if in_warmup:
-            self._warmup_left -= 1
-            lr = 0.1
-        elif detections:
-            lr = 0.0  # Jangan serap box yang terdeteksi YOLO ke background
-        else:
-            lr = 0.001
-        motion_ratio, motion_boxes = self._analyze_motion(
-            roi_frame, learning_rate=lr, roi_mask=roi_mask, need_boxes=(not detections and not in_warmup)
-        )
 
         # ---- JALUR 1: YOLO MENDETEKSI BOX (PER-BOX TRACKING) ----
         if detections:
-            # YOLO berhasil baca -> matikan/reset status missed fallback
-            self.missed_streak = 0
-            self.no_motion_streak = 0
-            self.missed_captured_in_episode = False
 
             clean_dets = self._dedup_detections(detections)
             spec = self._resolve_line_spec(roi_coords, line_spec)
@@ -1064,11 +928,9 @@ class ROIEvalTrigger:
                     "counted_classes": counted_classes,
                     "dom_cls": dom_cls,
                     "dom_conf": dom_conf,
-                    "motion_ratio": motion_ratio,
-                    "motion_boxes": [],
-                }, motion_ratio, motion_boxes
+                }
 
-            return None, motion_ratio, motion_boxes
+            return None
 
         # ---- JALUR 2: YOLO 0 DETEKSI ----
         flushed_triggered = []
@@ -1101,34 +963,10 @@ class ROIEvalTrigger:
                 "counted_classes": counted_classes,
                 "dom_cls": dom_cls,
                 "dom_conf": dom_conf,
-                "motion_ratio": motion_ratio,
-                "motion_boxes": [],
                 "flushed_dets": [d for _, _, d in flushed_triggered],
-            }, motion_ratio, motion_boxes
+            }
 
-        # Motion Fallback: hanya aktif setelah warmup & hanya saat YOLO 0 deteksi
-        if self.enable_motion and not in_warmup:
-            if motion_ratio >= self.motion_area_ratio:
-                self.no_motion_streak = 0
-                self.missed_streak += 1
-                in_line = self._motion_at_capture_line(motion_boxes, roi_coords, line_spec=line_spec)
-                ready_missed = (self.missed_streak >= self.trigger_frames) and in_line
-                if ready_missed and not self.missed_captured_in_episode:
-                    self.missed_captured_in_episode = True
-                    return {
-                        "reason": "MISSED_BY_YOLO",
-                        "dom_cls": -1,
-                        "dom_conf": 0.0,
-                        "motion_ratio": motion_ratio,
-                        "motion_boxes": motion_boxes,
-                    }, motion_ratio, motion_boxes
-            else:
-                self.no_motion_streak += 1
-                if self.no_motion_streak >= self.motion_quiet_frames:
-                    self.missed_streak = 0
-                    self.missed_captured_in_episode = False
-
-        return None, motion_ratio, motion_boxes
+        return None
 
 
 # ============= OVERLAY RENDERING =============
@@ -1158,8 +996,8 @@ def _wrap_variant_count_lines(variant_counts, max_width_px, font_scale=0.44, thi
 
 
 def draw_eval_overlay(
-    frame, detections, roi_coords, motion_ratio, motion_boxes,
-    mid_result=None, stats_boxes=0, stats_det=0, stats_missed=0, variant_counts=None,
+    frame, detections, roi_coords,
+    mid_result=None, stats_boxes=0, stats_det=0, variant_counts=None,
     poly_pts=None, line_spec=None, show_gui_controls=False
 ):
     out = frame.copy()
@@ -1212,11 +1050,6 @@ def draw_eval_overlay(
         if line_drawing and line_start_pt and line_curr_pt:
             cv2.line(out, line_start_pt, line_curr_pt, (0, 255, 120), 2)
 
-    # Gambar kotak motion jika YOLO missed
-    if not detections and motion_boxes:
-        for mx1, my1, mx2, my2 in motion_boxes:
-            cv2.rectangle(out, (rx1 + mx1, ry1 + my1), (rx1 + mx2, ry1 + my2), (0, 140, 255), 2)
-
     # Gambar bounding box deteksi YOLO
     for det in detections:
         x1, y1, x2, y2 = int(det["x1"]), int(det["y1"]), int(det["x2"]), int(det["y2"])
@@ -1240,7 +1073,7 @@ def draw_eval_overlay(
     mode_tag = f"MODE:{roi_mode.upper()}" + (f" ({custom_tool.upper()})" if roi_mode == "custom" else "")
     cv2.putText(
         out,
-        f"AUTO-CAPTURE [{mode_tag}] | Box: {stats_boxes} | Det Cap: {stats_det} | Missed Cap: {stats_missed}",
+        f"AUTO-CAPTURE [{mode_tag}] | Box: {stats_boxes} | Det Cap: {stats_det}",
         (12, panel_y + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 230, 230), 2
     )
     mid_txt = (
@@ -1273,7 +1106,7 @@ def draw_eval_overlay(
 
 # ============= MAIN =============
 def parse_args():
-    parser = argparse.ArgumentParser(description="Auto-Capture Evaluator (Headless / ROI + Motion Fallback)")
+    parser = argparse.ArgumentParser(description="Auto-Capture Evaluator (Headless / ROI)")
     parser.add_argument("--gui", action="store_true", help="Tampilkan GUI window (default: headless tanpa GUI)")
     parser.add_argument("--mode", choices=("rect", "custom"), default=None,
                         help="Override mode ROI: rect (persegi) atau custom (bebas + garis miring)")
@@ -1281,7 +1114,10 @@ def parse_args():
     parser.add_argument("--conf", type=float, default=CONFIDENCE_THRESHOLD, help="Confidence threshold YOLO")
     parser.add_argument("--trigger-frames", type=int, default=TRIGGER_FRAMES, help="Jumlah frame stabil untuk trigger")
     parser.add_argument("--no-mid", action="store_true", help="Nonaktifkan pembacaan MID OCR")
-    parser.add_argument("--no-motion", action="store_true", help="Nonaktifkan motion fallback")
+    parser.add_argument("--backend", choices=("auto", "openvino", "pt"), default="auto",
+                        help="Runtime model YOLO: auto (CUDA/OpenVINO iGPU/CPU), openvino, atau pt")
+    parser.add_argument("--device", default="auto",
+                        help="Device inferensi: auto, intel:gpu, intel:cpu, cpu, atau cuda")
     return parser.parse_args()
 
 
@@ -1365,7 +1201,6 @@ def main():
     conf_thresh = args.conf
     trigger_frames = max(1, args.trigger_frames)
     use_mid = AUTO_MID_READ and (not args.no_mid) and has_mid_reader
-    use_motion = ENABLE_MOTION_FALLBACK and (not args.no_motion)
 
     model_path = resolve_model_path()
     load_roi_config()
@@ -1381,26 +1216,32 @@ def main():
     print(f"  Camera       : {args.source}")
     print(f"  Confidence   : {conf_thresh}")
     print(f"  Trigger      : {trigger_frames} frame asli + Capture Line (tanpa cooldown)")
-    print(f"  Motion Fallb : {'ON (missed-only)' if use_motion else 'OFF'}")
     print(f"  MID OCR      : {'ON' if use_mid else 'OFF'}")
     print(f"  Output Dir   : {BASE_OUT_DIR}")
     print("=" * 68)
 
-    model = YOLO(model_path)
-    try:
-        import torch
-        if not torch.cuda.is_available():
-            ENABLE_FP16 = False
-            print("  [DEVICE] CPU mode (FP16 OFF)")
-        else:
-            print(f"  [DEVICE] {torch.cuda.get_device_name(0)} (FP16 ON)")
-    except ImportError:
-        ENABLE_FP16 = False
+    rt = resolve_yolo_runtime(
+        model_path,
+        backend=args.backend,
+        device=args.device,
+        imgsz=640,
+    )
+    infer_device = rt["device"]
+    ENABLE_FP16 = rt["use_half"]
+    print(f"  [DEVICE] {rt['desc']} | Weight: {os.path.basename(rt['model_path'].rstrip('/\\\\'))}")
+    model = YOLO(rt["model_path"], task="detect")
+    warmup_yolo_model(model, imgsz=640, device=infer_device, use_half=ENABLE_FP16)
 
     mid_reader = None
     if use_mid:
         try:
-            mid_reader = MIDReader(use_barcode=True, use_ocr=True, ocr_gpu=False)
+            mid_reader = MIDReader(
+                use_barcode=True,
+                use_ocr=True,
+                ocr_gpu=False,
+                detector_backend=args.backend,
+                detector_device=args.device,
+            )
             if mid_reader.use_ocr:
                 mid_reader._init_ocr()
             print("  [MID] Hybrid Barcode + PaddleOCR aktif (tanpa EasyOCR fallback agar bebas lag)")
@@ -1419,10 +1260,6 @@ def main():
         capture_line_ratio=CAPTURE_LINE_RATIO,
         empty_reset_frames=EMPTY_RESET_FRAMES,
         max_step_px=MAX_FRAME_STEP_PX,
-        enable_motion=use_motion,
-        motion_warmup=MOTION_WARMUP_FRAMES,
-        motion_area_ratio=MOTION_AREA_RATIO,
-        motion_quiet_frames=MOTION_QUIET_FRAMES,
     )
 
     stop_requested = False
@@ -1446,7 +1283,6 @@ def main():
     recent_frames = deque(maxlen=MID_RETRY_FRAMES)
     stats_boxes = 0
     stats_det = 0
-    stats_missed = 0
     variant_counts = {cid: 0 for cid in VARIANT_CONFIG}
     frames_processed = 0
     fps_window_start = time.time()
@@ -1504,6 +1340,8 @@ def main():
                 "verbose": False,
                 "imgsz": 640,
             }
+            if infer_device is not None:
+                predict_kwargs["device"] = infer_device
             if ENABLE_FP16:
                 predict_kwargs["half"] = True
 
@@ -1551,27 +1389,21 @@ def main():
 
             recent_frames.append((frame, list(detections)))
 
-            # Cek trigger auto-capture (Capture Line + stabil N frame) + motion fallback
-            event, motion_ratio, motion_boxes = trigger_mgr.update(
+            # Cek trigger auto-capture (Capture Line + stabil N frame)
+            event = trigger_mgr.update(
                 detections,
-                infer_img,
                 roi_coords=(rx1, ry1, rx2, ry2),
                 line_spec=line_spec,
-                roi_mask=poly_mask,
             )
 
             if event is not None:
                 reason = event["reason"]
-                if reason == "MISSED_BY_YOLO":
-                    stats_missed += 1
-                    counted_qty = 0
-                else:
-                    stats_det += 1
-                    counted_list = event.get("counted_classes") or [event["dom_cls"]]
-                    counted_qty = len(counted_list)
-                    for c_id in counted_list:
-                        variant_counts[c_id] = variant_counts.get(c_id, 0) + 1
-                        stats_boxes += 1
+                stats_det += 1
+                counted_list = event.get("counted_classes") or [event["dom_cls"]]
+                counted_qty = len(counted_list)
+                for c_id in counted_list:
+                    variant_counts[c_id] = variant_counts.get(c_id, 0) + 1
+                    stats_boxes += 1
 
                 cap_frame = frame
                 cap_dets = list(detections)
@@ -1587,9 +1419,8 @@ def main():
 
                 ovl_img = draw_eval_overlay(
                     cap_frame, cap_dets, (rx1, ry1, rx2, ry2),
-                    motion_ratio, motion_boxes,
                     mid_result=None,
-                    stats_boxes=stats_boxes, stats_det=stats_det, stats_missed=stats_missed,
+                    stats_boxes=stats_boxes, stats_det=stats_det,
                     variant_counts=variant_counts,
                     poly_pts=poly_pts_px, line_spec=line_spec, show_gui_controls=False,
                 )
@@ -1602,18 +1433,14 @@ def main():
                     "counted_qty": counted_qty,
                     "dom_cls": event["dom_cls"],
                     "dom_conf": event["dom_conf"],
-                    "motion_ratio": event["motion_ratio"],
-                    "motion_boxes": list(motion_boxes),
-                    "roi_coords": (rx1, ry1, rx2, ry2),
                     "retry_frames": retry_snaps,
                 })
 
             if show_gui:
                 disp = draw_eval_overlay(
                     frame, detections, (rx1, ry1, rx2, ry2),
-                    motion_ratio, motion_boxes,
                     mid_result=save_worker.last_mid_result,
-                    stats_boxes=stats_boxes, stats_det=stats_det, stats_missed=stats_missed,
+                    stats_boxes=stats_boxes, stats_det=stats_det,
                     variant_counts=variant_counts,
                     poly_pts=poly_pts_px, line_spec=line_spec, show_gui_controls=True,
                 )
@@ -1628,7 +1455,7 @@ def main():
                 real_fps = frames_processed / elapsed
                 print(
                     f"  [{datetime.now().strftime('%H:%M:%S')}] ALIVE | "
-                    f"Cam FPS: {real_fps:.1f} | Box: {stats_boxes} | Detected Cap: {stats_det} | Missed Cap: {stats_missed}"
+                    f"Cam FPS: {real_fps:.1f} | Box: {stats_boxes} | Detected Cap: {stats_det}"
                 )
                 frames_processed = 0
                 fps_window_start = now_t
@@ -1650,7 +1477,6 @@ def main():
             if variant_counts[cid] > 0:
                 v_name = VARIANT_CONFIG.get(cid, {}).get("name", f"Class_{cid}")
                 print(f"    - {v_name:28s}: {variant_counts[cid]}")
-        print(f"  Missed Captures   : {stats_missed}")
         print(f"  Output Folder     : {BASE_OUT_DIR}")
         print(f"  Log Excel         : {save_worker.xlsx_path}")
         print("=" * 68)
