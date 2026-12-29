@@ -36,13 +36,13 @@ except ImportError:
 try:
     import zxingcpp
     HAS_ZXING = True
-except ImportError:
+except (ImportError, OSError):
     HAS_ZXING = False
 
 try:
     import pyzbar.pyzbar as pyzbar
     HAS_PYZBAR = True
-except ImportError:
+except (ImportError, OSError):
     HAS_PYZBAR = False
 
 # Import EasyOCR (optional fallback untuk full-frame)
@@ -142,8 +142,14 @@ class MIDReader:
         # Cetak Status Engine
         det_status = f"YOLO ({os.path.basename(self.detector_model_path)})" if self.yolo_detector else "Disabled / Not Found"
         ocr_status = "PaddleOCR PP-OCRv4 (Ready)" if self.use_paddle else ("EasyOCR (Fallback)" if self.use_easyocr else "Disabled")
+        barcode_status = (
+            "zxing-cpp + pyzbar" if (self.use_barcode and HAS_ZXING and HAS_PYZBAR)
+            else "zxing-cpp" if (self.use_barcode and HAS_ZXING)
+            else "pyzbar" if (self.use_barcode and HAS_PYZBAR)
+            else "Disabled"
+        )
         print(f"[MIDReader] Stage 1 (ROI Detector) : {det_status}")
-        print(f"[MIDReader] Stage 2 (Barcode)      : {'zxing-cpp + pyzbar' if HAS_ZXING and HAS_PYZBAR else 'Active' if self.use_barcode else 'Disabled'}")
+        print(f"[MIDReader] Stage 2 (Barcode)      : {barcode_status}")
         print(f"[MIDReader] Stage 2 (OCR Engine)   : {ocr_status}")
         print(f"[MIDReader] Database MID           : {len(self.db.get('variants', {}))} varian terdaftar")
 
