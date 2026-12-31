@@ -1228,7 +1228,7 @@ def main():
     )
     infer_device = rt["device"]
     ENABLE_FP16 = rt["use_half"]
-    print(f"  [DEVICE] {rt['desc']} | Weight: {os.path.basename(rt['model_path'].rstrip('/\\\\'))}")
+    print(f"  [DEVICE] {rt['desc']} | Weight: {os.path.basename(os.path.normpath(rt['model_path']))}")
     model = YOLO(rt["model_path"], task="detect")
     warmup_yolo_model(model, imgsz=640, device=infer_device, use_half=ENABLE_FP16)
 
